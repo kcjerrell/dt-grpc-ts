@@ -1,5 +1,6 @@
 import { Float16Array } from '@petamoriken/float16';
 import { convertResponseImage } from './imageHelpers';
+import { decompress } from './fpzip/decompress';
 import { BufferWithInfo } from './imageBuffer';
 
 const decoders: {
@@ -21,6 +22,19 @@ decoders['v1'] =
 
       return [r, g, b]
     }
+
+// SDXL latent -> RGB projection. Coefficients are ComfyUI's `latent_formats.SDXL`
+// factors (comfy/latent_formats.py), scaled by 255 to match this module's convention.
+// ComfyUI's own bias centers near black; brightened here to match this module's
+// v1/v2 mid-gray baseline so the preview is actually visible.
+decoders['sdxl_base_v0.9'] =
+  (v0, v1, v2, v3) => {
+    const r = 93.0955 * v0 - 64.5915 * v1 + 27.438 * v2 - 80.7075 * v3 + 87.642
+    const g = 107.916 * v0 - 1.071 * v1 + 28.3305 * v2 - 63.546 * v3 + 55.5375
+    const b = 110.6955 * v0 + 27.234 * v1 - 9.231 * v2 - 55.794 * v3 + 59.7195
+
+    return [r, g, b]
+  }
 
 /**
  * Decodes a preview image returned by the gRPC API.
@@ -44,15 +58,33 @@ export async function decodePreview(
 
   const offset = 68;
 
-  const f16a = new Float16Array(preview.buffer, offset);
-  const u8c = new Uint8ClampedArray((preview.length / 2 / 4) * 3);
+  // The server can FPZIP-compress the preview payload -- same magic number
+  // convertResponseImage already checks for final images. Reading compressed bytes as raw
+  // float16 without decompressing first produces effectively random values (full-frame static),
+  // since the compressed stream doesn't happen to fail loudly, it just decodes as garbage.
+  const isCompressed = intBuffer[0] === 1012247;
 
-  for (let i = 0; i < f16a.length / 4; i++) {
+  let floats: { length: number; [index: number]: number };
+  if (isCompressed) {
+    floats = await decompress(preview.slice(offset));
+  } else {
+    // Preview frames streamed mid-sampling can be truncated relative to the header's
+    // declared width/height, so clamp to what's actually available instead of trusting it.
+    const availableBytes = preview.byteLength - offset
+    const declaredFloats = width * height * channels
+    const availableFloats = Math.max(0, Math.floor(availableBytes / 2))
+    const floatCount = Math.min(declaredFloats, availableFloats - (availableFloats % 4))
+    floats = new Float16Array(preview.buffer, preview.byteOffset + offset, floatCount)
+  }
+
+  const u8c = new Uint8ClampedArray(width * height * 3)
+
+  for (let i = 0; i < floats.length / 4; i++) {
     [u8c[i * 3], u8c[i * 3 + 1], u8c[i * 3 + 2]] = decoders[version](
-      f16a[i * 4],
-      f16a[i * 4 + 1],
-      f16a[i * 4 + 2],
-      f16a[i * 4 + 3]
+      floats[i * 4],
+      floats[i * 4 + 1],
+      floats[i * 4 + 2],
+      floats[i * 4 + 3]
     );
   }
 
